@@ -24,7 +24,10 @@ import org.apache.shenyu.common.dto.ConfigData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.common.utils.InitialSyncApplication;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
 import java.util.List;
@@ -35,9 +38,17 @@ import java.util.Objects;
  */
 public class RuleDataRefresh extends AbstractDataRefresh<RuleData> {
 
+    private static final Logger LOG = LoggerFactory.getLogger(RuleDataRefresh.class);
+
     private final PluginDataSubscriber pluginDataSubscriber;
 
     private final String namespaceId;
+
+    private volatile ConfigData<RuleData> appliedConfig;
+
+    private volatile boolean incomplete;
+
+    private boolean applying;
 
     public RuleDataRefresh(final PluginDataSubscriber pluginDataSubscriber) {
         this(pluginDataSubscriber, Constants.SYS_DEFAULT_NAMESPACE_ID);
@@ -60,25 +71,63 @@ public class RuleDataRefresh extends AbstractDataRefresh<RuleData> {
     }
 
     @Override
-    protected boolean updateCacheIfNeed(final ConfigData<RuleData> result) {
-        return updateCacheIfNeed(result, ConfigGroupEnum.RULE);
+    protected synchronized boolean updateCacheIfNeed(final ConfigData<RuleData> result) {
+        if (applying || !shouldApply(result)) {
+            return false;
+        }
+        // Even a rejected snapshot can already have changed some rows in the subscriber.
+        applying = true;
+        incomplete = true;
+        InitialSyncApplication.observe(() -> applySnapshot(result.getData()))
+                .whenComplete((ignored, failure) -> completeSnapshot(result, failure));
+        return !incomplete;
+    }
+
+    private boolean shouldApply(final ConfigData<RuleData> result) {
+        if (Objects.isNull(appliedConfig)) {
+            return true;
+        }
+        if (Objects.equals(appliedConfig.getMd5(), result.getMd5())) {
+            // An Admin may have rolled back to the last good digest after a partial update.
+            return incomplete;
+        }
+        return result.getLastModifyTime() > appliedConfig.getLastModifyTime();
+    }
+
+    private void applySnapshot(final List<RuleData> data) {
+        try {
+            refresh(data);
+        } catch (RuntimeException ex) {
+            // Keep any work registered before the throw in the same completion.
+            InitialSyncApplication.reportFailure(ex);
+        }
+    }
+
+    private synchronized void completeSnapshot(final ConfigData<RuleData> result, final Throwable failure) {
+        applying = false;
+        if (Objects.nonNull(failure)) {
+            LOG.warn("HTTP rule snapshot application failed, requesting another snapshot", failure);
+            return;
+        }
+        if (Objects.isNull(appliedConfig) || result.getLastModifyTime() > appliedConfig.getLastModifyTime()) {
+            appliedConfig = result;
+        }
+        incomplete = false;
+    }
+
+    boolean isRecoveryRequired() {
+        return incomplete;
     }
 
     @Override
     public ConfigData<?> cacheConfigData() {
-        return GROUP_CACHE.get(ConfigGroupEnum.RULE);
+        return appliedConfig;
     }
 
     @Override
     public Boolean refresh(final JsonObject data) {
-        // The factory visits every group, so unrelated responses must not wait for rule callbacks.
-        if (!data.has(ConfigGroupEnum.RULE.name())) {
-            return false;
-        }
-        // Keep version selection and synchronous application in the same order across Admin polls.
-        synchronized (this) {
-            return super.refresh(data);
-        }
+        final JsonObject rules = convert(data);
+        return Objects.nonNull(rules) && updateCacheIfNeed(fromJson(rules));
     }
 
     @Override

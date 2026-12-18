@@ -24,6 +24,7 @@ import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.common.utils.InitialSyncApplication;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -43,14 +45,17 @@ import java.util.concurrent.TimeoutException;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 public final class RuleDataRefreshTest {
@@ -180,7 +185,7 @@ public final class RuleDataRefreshTest {
             });
             assertTrue(started.await(5, TimeUnit.SECONDS));
             assertThrows(TimeoutException.class, () -> second.get(500, TimeUnit.MILLISECONDS));
-            assertThat(factory.cacheConfigData(ConfigGroupEnum.RULE).getMd5(), is("v2"));
+            assertNull(factory.cacheConfigData(ConfigGroupEnum.RULE));
             release.countDown();
             assertTrue(first.get(5, TimeUnit.SECONDS));
             assertTrue(second.get(5, TimeUnit.SECONDS));
@@ -193,6 +198,78 @@ public final class RuleDataRefreshTest {
             executor.shutdownNow();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    public void testRejectedRuleCanRetryIdenticalSnapshot() {
+        final PluginDataSubscriber subscriber = mock(PluginDataSubscriber.class);
+        final RuleDataRefresh refresh = new RuleDataRefresh(subscriber);
+        final String namespace = Constants.SYS_DEFAULT_NAMESPACE_ID;
+        final JsonObject first = snapshot("first", 1, List.of(rule("first")));
+        doAnswer(invocation -> {
+            InitialSyncApplication.reportFailure(new IllegalStateException("rejected row"));
+            return null;
+        }).doNothing().when(subscriber).applyRuleDataSnapshot(eq(namespace), anyList());
+
+        assertFalse(refresh.refresh(first));
+        assertNull(refresh.cacheConfigData());
+        assertTrue(refresh.refresh(first));
+        assertThat(refresh.cacheConfigData().getMd5(), is("first"));
+        assertFalse(refresh.refresh(first));
+        verify(subscriber, times(2)).applyRuleDataSnapshot(eq(namespace), anyList());
+    }
+
+    @Test
+    public void testFailedReplacementCanRestoreLastSuccessfulDigestWithoutRegressingTimestamp() {
+        final PluginDataSubscriber subscriber = mock(PluginDataSubscriber.class);
+        final RuleDataRefresh refresh = new RuleDataRefresh(subscriber);
+        final String namespace = Constants.SYS_DEFAULT_NAMESPACE_ID;
+        final List<RuleData> original = List.of(rule("original"));
+        final List<RuleData> replacement = List.of(rule("replacement"));
+        doThrow(new IllegalStateException("partial apply")).when(subscriber).applyRuleDataSnapshot(namespace, replacement);
+
+        assertTrue(refresh.refresh(snapshot("original", 10, original)));
+        assertFalse(refresh.refresh(snapshot("replacement", 11, replacement)));
+        assertThat(refresh.cacheConfigData().getMd5(), is("original"));
+        assertFalse(refresh.refresh(snapshot("unrelated", 8, List.of(rule("stale")))));
+        assertTrue(refresh.refresh(snapshot("original", 9, original)));
+        assertThat(refresh.cacheConfigData().getLastModifyTime(), is(10L));
+        assertFalse(refresh.refresh(snapshot("original", 12, original)));
+        verify(subscriber, times(2)).applyRuleDataSnapshot(namespace, original);
+        verify(subscriber, never()).applyRuleDataSnapshot(namespace, List.of(rule("stale")));
+    }
+
+    @Test
+    public void testDeferredRejectionAndSuccessControlDigestPublication() {
+        final PluginDataSubscriber subscriber = mock(PluginDataSubscriber.class);
+        final RuleDataRefresh refresh = new RuleDataRefresh(subscriber);
+        final String namespace = Constants.SYS_DEFAULT_NAMESPACE_ID;
+        final CompletableFuture<Void> first = new CompletableFuture<>();
+        final CompletableFuture<Void> second = new CompletableFuture<>();
+        final JsonObject empty = snapshot("empty", 2, List.of());
+        doAnswer(invocation -> {
+            InitialSyncApplication.register(first);
+            return null;
+        }).doAnswer(invocation -> {
+            InitialSyncApplication.register(second);
+            return null;
+        }).when(subscriber).applyRuleDataSnapshot(namespace, List.of());
+
+        assertTrue(refresh.refresh(snapshot("original", 1, List.of(rule("original")))));
+        assertFalse(refresh.refresh(empty));
+        assertFalse(refresh.refresh(empty));
+        final JsonObject newer = snapshot("newer", 3, List.of(rule("newer")));
+        assertFalse(refresh.refresh(newer));
+        assertThat(refresh.cacheConfigData().getMd5(), is("original"));
+        first.completeExceptionally(new IllegalStateException("deferred failure"));
+        assertThat(refresh.cacheConfigData().getMd5(), is("original"));
+        assertFalse(refresh.refresh(empty));
+        verify(subscriber, times(2)).applyRuleDataSnapshot(namespace, List.of());
+        second.complete(null);
+        assertThat(refresh.cacheConfigData().getMd5(), is("empty"));
+        assertFalse(refresh.refresh(empty));
+        assertTrue(refresh.refresh(newer));
+        assertThat(refresh.cacheConfigData().getMd5(), is("newer"));
     }
 
     private RuleData rule(final String name) {
