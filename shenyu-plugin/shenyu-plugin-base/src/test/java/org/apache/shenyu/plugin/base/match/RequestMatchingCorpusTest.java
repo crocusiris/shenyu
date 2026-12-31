@@ -28,6 +28,9 @@ import org.apache.shenyu.common.enums.SelectorTypeEnum;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
+import org.apache.shenyu.plugin.base.RouteExplainer;
+import org.apache.shenyu.plugin.base.RouteExplanation;
+import org.apache.shenyu.plugin.base.RouteSample;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
 import org.apache.shenyu.plugin.base.cache.MatchDataCache;
 import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObservation.CacheResolution;
@@ -35,6 +38,7 @@ import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObservation.Decision
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvFileSource;
 import org.springframework.context.ApplicationContext;
@@ -51,13 +55,16 @@ import reactor.test.publisher.PublisherProbe;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Compares the observed decision with the actual plugin dispatch for the shared orders requests.
+ * Compares each read-only explanation with the observed decision and actual plugin dispatch.
  */
+@Isolated("Replaces the shared Spring context, plugin data and match observer")
 final class RequestMatchingCorpusTest {
 
     private static final String PLUGIN = "divide";
@@ -142,6 +149,7 @@ final class RequestMatchingCorpusTest {
     private SelectorRuleMatchObservation execute(final MockServerHttpRequest request, final String selectorId, final String ruleId) {
         observations.clear();
         plugin.selections.clear();
+        final RouteExplanation report = explainWithoutSideEffects(request);
         PublisherProbe<Void> next = PublisherProbe.empty();
         StepVerifier.create(plugin.execute(MockServerWebExchange.from(request), exchange -> next.mono())).verifyComplete();
 
@@ -149,9 +157,33 @@ final class RequestMatchingCorpusTest {
         SelectorRuleMatchObservation event = observations.get(0);
         assertEquals(selectorId, event.getSelectorId());
         assertEquals(ruleId, event.getRuleId());
+        assertEquals(event.getDecision().name(), report.decision());
+        assertEquals(event.getSelectorId(), report.selectors().selectedId());
+        assertEquals(event.getRuleId(), report.rules().selectedId());
+        // The default miss handlers continue the chain, while the recording plugin ends it.
         assertEquals(Objects.isNull(ruleId), next.wasSubscribed());
         assertEquals(Objects.isNull(ruleId) ? List.of() : List.of(new Selection(selectorId, ruleId)), plugin.selections);
         return event;
+    }
+
+    private RouteExplanation explainWithoutSideEffects(final MockServerHttpRequest request) {
+        RouteSample sample = new RouteSample(NAMESPACE, PLUGIN, request.getMethod().name(), request.getURI().getRawPath(),
+                Map.of("X-Region", request.getHeaders().getFirst("X-Region")),
+                Map.of("version", request.getQueryParams().getFirst("version")),
+                Map.of("mode", request.getCookies().getFirst("mode").getValue()));
+        MatchDataCache cache = MatchDataCache.getInstance();
+        final Map<String, SelectorData> selectors = Map.copyOf(cache.getSelectorMatchCache().getOrDefault(PLUGIN, Map.of()));
+        final Map<String, RuleData> rules = Map.copyOf(cache.getRuleMatchCache().getOrDefault(PLUGIN, Map.of()));
+        long generation = BaseDataCache.getInstance().getVersion();
+
+        final RouteExplanation report = RouteExplainer.explain(sample, config.isMatchSortFirst());
+
+        assertTrue(observations.isEmpty());
+        assertTrue(plugin.selections.isEmpty());
+        assertEquals(generation, BaseDataCache.getInstance().getVersion());
+        assertEquals(selectors, cache.getSelectorMatchCache().getOrDefault(PLUGIN, Map.of()));
+        assertEquals(rules, cache.getRuleMatchCache().getOrDefault(PLUGIN, Map.of()));
+        return report;
     }
 
     private MockServerHttpRequest request(final String method, final String rawPath, final String region, final String version, final String mode) {

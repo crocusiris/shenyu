@@ -143,6 +143,10 @@ public final class ConfigLifecycleEvidence implements ConfigLifecycleRecorder, A
         return closed;
     }
 
+    String bootId() {
+        return boot;
+    }
+
     long stamp() {
         long value = sequence.get();
         return writers.get() == 0 ? value : -1;

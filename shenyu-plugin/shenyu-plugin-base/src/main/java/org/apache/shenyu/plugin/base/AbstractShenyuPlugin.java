@@ -259,7 +259,7 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         return doExecute(exchange, chain, selector, rule);
     }
 
-    private static RuleData lastEnabledRule(final List<RuleData> rules) {
+    static RuleData lastEnabledRule(final List<RuleData> rules) {
         for (int i = rules.size() - 1; i >= 0; i--) {
             RuleData rule = rules.get(i);
             if (Boolean.TRUE.equals(rule.getEnabled())) {
@@ -419,7 +419,7 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
                 }
                 unique = false;
             }
-            int specificity = MatchModeEnum.match(selector.getMatchMode(), MatchModeEnum.AND) ? CollectionUtils.size(selector.getConditionList()) : 0;
+            int specificity = specificity(selector.getMatchMode(), selector.getConditionList());
             if (Objects.isNull(best) || outranks(sortFirst, selector, specificity, best, bestSpecificity)) {
                 best = selector;
                 bestSpecificity = specificity;
@@ -453,7 +453,7 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
                 }
                 unique = false;
             }
-            int specificity = MatchModeEnum.match(rule.getMatchMode(), MatchModeEnum.AND) ? CollectionUtils.size(rule.getConditionDataList()) : 0;
+            int specificity = specificity(rule.getMatchMode(), rule.getConditionDataList());
             if (Objects.isNull(best) || outranks(sortFirst, rule, specificity, best, bestSpecificity)) {
                 best = rule;
                 bestSpecificity = specificity;
@@ -462,7 +462,11 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         return Pair.of(unique, best);
     }
 
-    private static boolean outranks(final boolean sortFirst, final BaseData candidate, final int specificity, final BaseData best, final int bestSpecificity) {
+    static int specificity(final Integer mode, final List<ConditionData> conditions) {
+        return MatchModeEnum.match(mode, MatchModeEnum.AND) ? CollectionUtils.size(conditions) : 0;
+    }
+
+    static boolean outranks(final boolean sortFirst, final BaseData candidate, final int specificity, final BaseData best, final int bestSpecificity) {
         if (sortFirst) {
             int sortOrder = Integer.compare(candidate.getSort(), best.getSort());
             return sortOrder < 0 || sortOrder == 0 && specificity > bestSpecificity;
